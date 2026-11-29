@@ -70,7 +70,8 @@ unless `isCareer(state)` (from `systems/modifiers.js`), so Quick Response must k
   what it owns) and entities by the declarative **schemas** (`schema.js`: every field is saved, derived or
   transient-with-a-reason). New field on an entity → declare it in its schema; `test/schema.test.js` fails until you
   do. Ids come from `nextId(state, name)` (per game, saved), never a module counter. `writeSlot` keeps three
-  generations and survives full or lying storage. Legacy fixtures (genuine old saves) are in `test/fixtures/legacy`.
+  generations, journals the save it replaces in `<key>.undo`, and survives full, lying or dying storage; the exact
+  guarantees and limits are at the top of `saves.js`. Envelope format 3 requires its integrity block (formats 1-2 do not). Legacy fixtures (genuine old saves) are in `test/fixtures/legacy`.
 - **Scenarios** are plain data (`data/scenarios.js`): the eight challenges and the custom ones share a
   format and `validateScenario`. `challenges.js` runs them; `?challenge=<id>` starts one.
 - **UI**: `ui/command.js` renders the Headquarters tabs and the incident-card extras and handles their

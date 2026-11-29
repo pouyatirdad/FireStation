@@ -189,14 +189,29 @@ M2 decisions:
 - Unknown fields are kept rather than dropped (forward-compatible and visible), at the cost of an `extra` bag.
 - A first load may clear a reference that points at nothing (a goal without a route, a patient who was taken
   away); after that a load is a fixed point. The test states exactly that.
-- Backups are rotated *after* the new live save has been written and read back. (The first version rotated first,
-  which let a failed save cost the oldest generation; the audit moved it. The price: if the tab is killed between the two
-  synchronous writes the previous save is not copied into the backups; the older generations are unaffected.)
-- Guarantees of `writeSlot`, written at the top of saves.js and tested: a failed write leaves the live save and all three
-  generations byte for byte as they were; `.gen1`, `.prev`, `.bak` and `.corrupt` are never deleted to make room; a write
-  that cannot be verified is not trusted; the one exception is storage that also refuses the repair write.
-- Integrity: counts of every list plus a 53-bit checksum. It detects any change to the shift or campaign text, not only
-  truncation. Its limits: it is not a security measure (anyone can recompute it), a 1-in-2^53 chance of an undetected random
-  change, and it cannot tell a *valid but wrong* save (a bug that writes consistent nonsense) from a good one. Hand edits to a
-  current save are reported as damage.
+- Backups are rotated *after* the new live save has been written and read back, and the save being replaced is first
+  copied to a one-slot journal (`<key>.undo`). The first version rotated before writing (a failed save cost a
+  generation); the second rotated after writing but had a window where a death lost the previous save; the journal
+  closes that window. The cost is one extra copy of a save for the length of a save (about 20-40 KB), dropped first
+  when room is short.
+- Guarantees of `writeSlot`, written at the top of saves.js and tested: a failed write leaves the live save and every
+  backup key byte for byte as it was, on every failure path (given-up backups are put back); `.gen1`, `.prev`, `.bak`
+  and `.corrupt` are never deleted to make room; a write that cannot be verified is not trusted.
+- Interruption: tested by killing a simulated browser after every storage operation (whole or torn) of seven kinds of
+  save (empty slot, live only, one backup, three backups, no rotation due, a nearly full browser, the genuine 0.9 save),
+  then recovering with a fresh reader. A previous save, or the new one, is always readable, and the previous one is never
+  lost except in the documented cases. Recovery is deterministic and idempotent. Limits, exactly: a torn single write
+  loses the new save, not the old one (on an empty slot there is nothing to fall back to); a browser that loses an
+  acknowledged write is undetectable; within about one save's size of a full browser the journal cannot coexist with the
+  new save, so a death in that window keeps the new save and the older backups but not the immediately previous one; if
+  the repair write is refused as well in a full browser, backups given up to make room may not fit back.
+- Two defects the interruption tests found in the journal itself, fixed: re-running a half-finished generation shift lost a
+  generation (the shift now collapses duplicates and ignores unreadable generations, so it is idempotent), and a torn
+  `.bak` copy of a pre-0.18 save was never repaired (it is now rewritten whenever it does not read).
+- Integrity: envelope format 3 (0.18) requires the block: every list count, the people count of a career, and a 53-bit
+  checksum of the shift and campaign text. The requirement keys off the envelope format, not the shift version or the
+  mere presence of a block, because 0.17.1 already wrote format 2 with no block: requiring it for "format 2 and later" would
+  have rejected the genuine 0.17.1 fixtures. Format 2 and 1 load as they always did, and are checked only if they carry a
+  block. Limits: it is not a security measure, a 1-in-2^53 chance of missing a random change, and it cannot tell a valid but
+  wrong save from a good one. Hand edits to a current save are reported as damage.
 - Re-sealing a saved blockade does not re-plan every vehicle's route (it used to), so a route comes back as it was.

@@ -103,6 +103,26 @@ Bugs found and fixed (each is covered by a test that fails on the code before th
   each list emptied, shortened or deleted, same-length damage, a career losing people, no false alarms on busy Quick,
   Career and Challenge saves). 9 of the 12 backup tests fail on the code before the audit.
 
+### Milestone 2 audit, second round — rollback, required integrity block, interrupted saves
+
+- **Rollback left backups missing.** When the save had given up `.gen3`, `.gen2` or `.replaced` to make room and the
+  read-back then failed, the previous live save was restored but the given-up backups were not. They are now put back on
+  every failure path. (A combined test: quota refuses the write, backups are removed, a second write is stored, the
+  read-back fails or throws, and every backup key ends up with exactly its original contents. If the repair write is
+  refused as well in a full browser the given-up backups may not fit back; that case is tested and documented.)
+- **A current save could pass with its integrity block removed.** From envelope format 3 the block is required and must be
+  complete (every list count, a career's people count, the checksum); a missing, partial or malformed block makes the
+  save damaged. Envelope format moved from 2 to 3 for this: 0.17.1 already wrote format 2 *without* a block, so requiring it
+  for "format 2 and later" would have rejected the genuine 0.17.1 saves. Formats 1 and 2 load as before.
+- **Interrupted saves (journal).** The save being replaced is copied to `<key>.undo` first; the new save is written over
+  the live slot and read back; the previous save becomes `.gen1`; the copy is removed. A death after any one of those storage
+  operations leaves the previous and/or the new save readable, and the next start settles it deterministically.
+  Tested by killing a simulated browser after every storage operation, whole or torn, of seven kinds of save, then reading
+  with a fresh instance. Exact limits are in `DEVELOPMENT_PROGRESS.md` and the header of `saves.js`.
+- Two defects in the journal's first version, found by those tests and fixed: re-running a half-finished generation shift
+  lost a generation, and a torn `.bak` copy of a pre-0.18 save was never repaired.
+- Tests: `rollback.test.js` (5), `integrity-required.test.js` (17), `crash.test.js` (12); 524 in all.
+
 ## 0.17.1 — Vehicles keep driving after a load
 
 - **Fixed:** a vehicle driving to a call stopped where it was after a save was loaded (a browser refresh

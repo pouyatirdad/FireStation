@@ -14127,7 +14127,7 @@ const { restoreScenarios } = __m["src/data/scenarios.js"];
 const { SKILLS } = __m["src/data/personnel.js"];
 // Saving and loading, safely.
 //
-// A save slot holds an *envelope*: `{ format, kind, savedAt, shift, campaign? }`.
+// A save slot holds an *envelope*: `{ format, kind, savedAt, check, shift, campaign? }`.
 // The shift is `serialize(state)` (version 18); the campaign is a career's
 // persistent data (version 2). Rules this module keeps:
 //
@@ -14135,32 +14135,54 @@ const { SKILLS } = __m["src/data/personnel.js"];
 //     copied to `<key>.bak` before anything overwrites it;
 //   - a save from a newer game (higher format or version) is never read down or overwritten;
 //   - a save that cannot be parsed is copied to `<key>.corrupt`, never deleted, and the newest
-//     readable backup generation is offered instead;
+//     readable backup is offered instead;
 //   - missing or damaged fields get safe defaults instead of failing the load (see schema.js);
 //   - the last three saves of a slot are kept (`<key>.gen1` newest ... `.gen3`), at least
 //     `BACKUP_EVERY_MS` apart.
 //
-// What `writeSlot` guarantees, case by case (tested in test/backups-audit.test.js):
+// What `writeSlot` guarantees (tested in test/backups-audit.test.js, rollback.test.js and crash.test.js;
+// the integrity block in savecheck.test.js and integrity-required.test.js):
 //
 //   1. The LIVE save. If a write fails for any reason (storage full, blocked, stored text not equal to what was
 //      written, read-back impossible) the slot afterwards holds exactly what it held before, or nothing if it
 //      was empty: a failed verification never leaves an unverified save behind. The one exception is storage
-//      that also refuses the repair write straight afterwards; then the previous text survives only as a backup.
-//   2. The three BACKUP GENERATIONS. A failed write does not touch them: they are byte-for-byte what they were.
-//      Backups are only rotated after the new live save has been written and read back, never before.
-//      To make room for a live save that does not fit, `.gen3`, `.gen2` and `.replaced` are given up (in that
-//      order) and put back if that did not help; `.gen1`, `.prev` (the replaced career), `.bak` (a pre-0.18
-//      save) and `.corrupt` are never deleted to make room.
-//   3. After a SUCCESSFUL write the generations move down one (the oldest is dropped, by design), but only if the
-//      save being replaced reads as a valid save: a damaged live save is never copied over a good backup. If the
-//      browser has no room for the rotated copy the save still succeeds and the history is just shorter.
+//      that also refuses the repair write straight afterwards; then the previous text survives as `.undo`.
+//   2. The BACKUPS. A failed write leaves every backup key byte for byte as it was, on every failure path
+//      (including backups that were given up to make room: they are put back). Backups are rotated only after
+//      the new live save has been written and read back. To make room, `.undo` (a duplicate of the save being
+//      replaced) goes first, then `.gen3`, `.gen2`, `.replaced`; `.gen1`, `.prev` (the replaced career), `.bak`
+//      (a pre-0.18 save) and `.corrupt` are never deleted to make room. After a SUCCESSFUL save the generations
+//      move down one and the oldest is dropped, by design, and only a save that reads as valid is rotated in.
+//   3. INTERRUPTION (the journal). The save being replaced is first copied to `<key>.undo`; the new save is then
+//      written over the live slot, read back, rotated into `.gen1`, and the journal removed. A process that dies
+//      after any one of those storage operations leaves the previous save and/or the new save recoverable:
+//        - before the live write: the live save is the previous save (`.undo` is a duplicate);
+//        - after it: the live save is the new one and `.undo` is the previous one;
+//        - during the rotation: the live save is the new one, `.undo` still holds the previous one, and the
+//          generations are old copies (some duplicated), never lost ones.
+//      The next start (`readSlot` or `writeSlot`) settles it deterministically: a leftover `.undo` is dropped if
+//      it duplicates a save, or finishes its rotation into `.gen1` when that is due; a live save that does not
+//      read is replaced by the newest of `.undo`, `.gen1`, `.gen2`, `.gen3` that does.
+//      What this does NOT cover (localStorage has no multi-key transaction and no durability promise):
+//        (a) a browser that stores a torn value for a single write: the live save then does not read and the
+//            previous save is recovered from `.undo`, so the NEW save is lost, never the old one. On an empty slot
+//            there is nothing to fall back to (nothing that existed was lost);
+//        (b) a browser that reports a write as done and loses it afterwards: undetectable from here;
+//        (c) a browser within about one save's size of full, where the journal and the new save cannot both fit:
+//            the journal is dropped before the live write (the oldest generation is given up first to try to keep
+//            it), and a death in that window leaves the new save and the older backups but not the immediately
+//            previous save (and with a torn write, the newest backup);
+//        (d) a write that fails its read-back while the repair write is refused too, in a full browser: the
+//            backups that were given up to make room may not fit back (only `.gen3`, `.gen2`, `.replaced`);
+//            nothing else is ever altered.
 //   4. An older game's save is never read down or overwritten (shift version, campaign version, envelope format).
 //
-// Detecting an incomplete or damaged save. The envelope carries a count of every list in the shift (vehicles,
-// crews, patients, people in the water, wrecks, forest fires, changed buildings, and a career's people) and a
-// 53-bit checksum of the shift and campaign text. A write cut short cannot parse as JSON at all; anything that
-// still parses but has lost or changed a section fails the counts or the checksum. Saves written before 0.18
-// carry no checksum and are accepted as they are (tested in test/savecheck.test.js).
+// Detecting an incomplete or damaged save. A 0.18 envelope (format 3) MUST carry an integrity block: a count of
+// every list in the shift (vehicles, crews, patients, people in the water, wrecks, forest fires, changed
+// buildings, and a career's people) and a 53-bit checksum of the shift and campaign text. A write cut short
+// cannot parse as JSON at all; anything that parses but has lost or changed a section, or whose block is
+// missing or malformed, is damaged. Envelopes written before 0.18 (format 1 and 2: 0.17.1 wrote format 2 with
+// no block) are accepted as they are, and checked only if they carry one.
 //
 // Storage is passed in (the browser's localStorage, or a stub in the tests).
 
@@ -14175,7 +14197,12 @@ const { SKILLS } = __m["src/data/personnel.js"];
 
 
 
-const ENVELOPE_FORMAT = 2;
+/**
+ * The envelope format. 3 (0.18) requires the integrity block; 2 is what 0.17 wrote (no block), 1 a bare shift.
+ * A build that reads a higher format than its own treats the save as newer and leaves it alone.
+ */
+const ENVELOPE_FORMAT = 3;
+const INTEGRITY_FORMAT = 3;
 const SHIFT_VERSION = CURRENT_SHIFT;
 const OLDEST_SHIFT = OLDEST;
 
@@ -14183,6 +14210,11 @@ const OLDEST_SHIFT = OLDEST;
 const GENERATIONS = 3;
 const BACKUP_EVERY_MS = 120000;
 const GEN_SUFFIXES = Array.from({ length: GENERATIONS }, (_, i) => `.gen${i + 1}`);
+
+/** The journal of a save in progress: a copy of the save being replaced. */
+const UNDO = '.undo';
+/** Where a damaged live save is looked for in, newest first. */
+const FALLBACKS = [UNDO, ...GEN_SUFFIXES];
 
 const KEYS = {
   quick: 'firestation.save.v16', // kept: Quick Response saves written by earlier versions live here
@@ -14410,11 +14442,12 @@ function readSlot(storage, key) {
     return { status: 'error', error: 'Storage is blocked' };
   }
   if (raw == null) return { status: 'none' };
+  settleJournal(storage, key, Date.now(), false);
   const result = inspectRaw(raw);
   if (result.status === 'corrupt') {
     keepCopy(storage, `${key}.corrupt`, raw);
     // The live save is damaged (a write that was cut short, say): offer the newest backup that reads.
-    for (const suffix of GEN_SUFFIXES) {
+    for (const suffix of FALLBACKS) {
       let backup = null;
       try {
         backup = storage.getItem(key + suffix);
@@ -14433,6 +14466,7 @@ function readSlot(storage, key) {
 // ------------------------------------------------------------ recovery ---
 
 const BACKUP_SUFFIXES = {
+  '.undo': 'the save that was being replaced when the game was interrupted',
   '.gen1': 'the previous save',
   '.gen2': 'the save before that',
   '.gen3': 'the oldest kept save',
@@ -14519,20 +14553,35 @@ function checkBlock(shift, shiftText, campaign, campaignText) {
   return check;
 }
 
-/** What is wrong with an envelope's integrity block, or null. Envelopes without one (before 0.18) pass. */
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+
+/**
+ * What is wrong with an envelope's integrity block, or null. From format 3 (0.18) the block is required and
+ * must be complete: every list count, the people count of a career, and the checksum. Older envelopes pass
+ * without one and are checked only against whatever they carry.
+ */
 function integrityProblem(value) {
+  const required = Number(value.format) >= INTEGRITY_FORMAT;
   const check = value.check;
-  if (!check || typeof check !== 'object') return null;
+  if (!check || typeof check !== 'object' || Array.isArray(check)) {
+    return required ? 'The save is damaged (its integrity block is missing)' : null;
+  }
   const shift = value.shift;
   if (!shift || typeof shift !== 'object') return 'The save has no shift';
   for (const k of COUNTED) {
-    if (Number.isFinite(check[k]) && (!Array.isArray(shift[k]) || shift[k].length !== check[k])) {
-      return `The save is incomplete (${k}: ${Array.isArray(shift[k]) ? shift[k].length : 'missing'} of ${check[k]})`;
+    const n = check[k];
+    if (required && !isCount(n)) return `The save is damaged (its ${k} count is missing or invalid)`;
+    if (isCount(n) && (!Array.isArray(shift[k]) || shift[k].length !== n)) {
+      return `The save is incomplete (${k}: ${Array.isArray(shift[k]) ? shift[k].length : 'missing'} of ${n})`;
     }
   }
-  if (Number.isFinite(check.people) && (!Array.isArray(value.campaign?.personnel) || value.campaign.personnel.length !== check.people)) {
+  if (required && (value.campaign != null || value.kind === 'career') && !isCount(check.people)) {
+    return 'The save is damaged (its people count is missing or invalid)';
+  }
+  if (isCount(check.people) && (!Array.isArray(value.campaign?.personnel) || value.campaign.personnel.length !== check.people)) {
     return 'The save is incomplete (people)';
   }
+  if (required && (typeof check.sum !== 'string' || check.sum === '')) return 'The save is damaged (its checksum is missing)';
   if (typeof check.sum === 'string') {
     const again = checksum(JSON.stringify(shift) + (value.campaign ? JSON.stringify(value.campaign) : ''));
     if (again !== check.sum) return 'The save is damaged (its checksum does not match)';
@@ -14545,29 +14594,71 @@ const savedAtOf = (raw) => {
   return p.ok && p.value && Number.isFinite(p.value.savedAt) ? p.value.savedAt : 0;
 };
 
-/**
- * After a successful write: keep `existing` (the save that was just replaced) as generation 1 when it is a
- * valid save and old enough, shifting the others down. Best effort: a failure only means a shorter history.
- */
-function rotate(storage, key, existing, now) {
+const loadable = (raw) => {
+  const info = inspectRaw(raw);
+  return info.status === 'ok' || info.status === 'migrated';
+};
+
+const safeGet = (storage, key) => {
   try {
-    const info = inspectRaw(existing);
-    if (info.status !== 'ok' && info.status !== 'migrated') return false; // never copy damage over a good backup
-    const g1 = storage.getItem(key + GEN_SUFFIXES[0]);
-    const when = savedAtOf(existing) || now;
-    if (g1 != null && when - savedAtOf(g1) < BACKUP_EVERY_MS) return false;
-    for (let i = GENERATIONS - 1; i >= 1; i--) {
-      const older = storage.getItem(key + GEN_SUFFIXES[i - 1]);
-      if (older != null) storage.setItem(key + GEN_SUFFIXES[i], older);
-    }
-    storage.setItem(key + GEN_SUFFIXES[0], existing);
-    return true;
+    return storage.getItem(key);
   } catch {
-    return false;
+    return null;
+  }
+};
+
+/** Is it time to keep `text` as a new backup generation (the newest one is older than `BACKUP_EVERY_MS`)? */
+const rotationDue = (text, g1, now) => g1 == null || (savedAtOf(text) || now) - savedAtOf(g1) >= BACKUP_EVERY_MS;
+
+/**
+ * Make `text` the newest generation and shift the others down. Safe to run again after an interruption at any
+ * point: the new list is the old one with `text` in front and any two neighbours that are the same text
+ * collapsed (a half-finished shift leaves exactly such a pair), cut to `GENERATIONS`; it is written oldest first
+ * and only where it differs. Throws if the browser refuses a write.
+ */
+function pushGeneration(storage, key, text) {
+  // (a generation that does not read, cut short by an interruption, is not a generation: it is replaced)
+  const now = GEN_SUFFIXES.map((sfx) => storage.getItem(key + sfx)).filter((t) => t != null && loadable(t));
+  const next = [text, ...now].filter((t, i, all) => i === 0 || t !== all[i - 1]).slice(0, GENERATIONS);
+  for (let i = next.length - 1; i >= 0; i--) {
+    if (storage.getItem(key + GEN_SUFFIXES[i]) !== next[i]) storage.setItem(key + GEN_SUFFIXES[i], next[i]);
   }
 }
 
-/** Backups that may be given up, in this order, to make room for a live save (see the guarantees above). */
+/**
+ * Keep a copy of a save from before 0.18 under `<key>.bak`: written if there is none, and written again if
+ * what is there does not read (an earlier copy that was cut short), so the copy is always whole.
+ */
+function keepLegacyCopy(storage, key, existing) {
+  const bak = storage.getItem(`${key}.bak`);
+  if (bak == null || (bak !== existing && !loadable(bak))) storage.setItem(`${key}.bak`, existing);
+}
+
+/**
+ * Settle what an interrupted save left behind (see the header: INTERRUPTION). With a live save that reads, a
+ * leftover journal is dropped if it duplicates a save, or finished into `.gen1` when a backup is due. With a
+ * live save that does not read, a reader leaves the journal where it is (it is the first place `readSlot` looks),
+ * and a writer keeps it as a backup before the damaged live save is replaced. Best effort; run twice it does the
+ * same as run once.
+ */
+function settleJournal(storage, key, now, writing) {
+  try {
+    const undo = storage.getItem(key + UNDO);
+    if (undo == null) return;
+    const live = storage.getItem(key);
+    const g1 = storage.getItem(key + GEN_SUFFIXES[0]);
+    const undoOk = loadable(undo);
+    if (live != null && loadable(live)) {
+      if (undoOk && undo !== live && undo !== g1 && rotationDue(undo, g1, now)) pushGeneration(storage, key, undo);
+      storage.removeItem(key + UNDO);
+    } else if (writing) {
+      if (undoOk && undo !== g1) pushGeneration(storage, key, undo);
+      storage.removeItem(key + UNDO);
+    }
+  } catch { /* best effort: the journal stays and is settled next time */ }
+}
+
+/** Backups that may be given up, in this order, to make room for a live save (see the header). */
 const EXPENDABLE = [GEN_SUFFIXES[GENERATIONS - 1], GEN_SUFFIXES[GENERATIONS - 2], '.replaced'].filter(Boolean);
 
 /**
@@ -14585,12 +14676,17 @@ function writeSlot(storage, key, { kind, shift, campaign = null }, { now = Date.
           || Number(p.value.shift?.version) > SHIFT_VERSION || Number(p.value.campaign?.version) > CAMPAIGN_VERSION) {
           return { ok: false, reason: 'newer', error: 'A newer save is stored here; it was not overwritten' };
         }
-        if (p.value.format == null) keepCopy(storage, `${key}.bak`, existing);
+        if (p.value.format == null) {
+          try {
+            keepLegacyCopy(storage, key, existing);
+          } catch { /* no room for it: the journal below still holds the save */ }
+        }
       }
     }
   } catch {
     return { ok: false, reason: 'storage', error: 'Could not save — the browser blocked storage' };
   }
+  settleJournal(storage, key, now, true);
 
   // Everything is built in memory first; the text is assembled by hand so the shift is written out only once.
   let text;
@@ -14604,8 +14700,50 @@ function writeSlot(storage, key, { kind, shift, campaign = null }, { now = Date.
     return { ok: false, reason: 'storage', error: 'Could not save — the shift could not be written out' };
   }
 
-  const freed = []; // [suffix, text] of the backups given up, so they can be put back if it was no use
-  const attempt = () => {
+  // 1. The journal: a copy of the save about to be replaced (only if it reads), so that a death at any later point
+  //    leaves it recoverable. Best effort: with no room it is skipped.
+  const valid = existing != null && loadable(existing);
+  const due = valid && rotationDue(existing, safeGet(storage, key + GEN_SUFFIXES[0]), now);
+  let journaled = false;
+  const freed = []; // [suffix, text] of the backups given up, so they can be put back if the save fails
+  const tryJournal = () => {
+    try {
+      storage.setItem(key + UNDO, existing);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (valid) {
+    journaled = tryJournal();
+    if (!journaled && due) {
+      // No room. The oldest generation is about to be dropped by the rotation anyway, so give it up for the journal.
+      const sfx = GEN_SUFFIXES[GENERATIONS - 1];
+      const oldest = safeGet(storage, key + sfx);
+      if (oldest != null) {
+        try {
+          storage.removeItem(key + sfx);
+          freed.push([sfx, oldest]);
+          journaled = tryJournal();
+          if (!journaled) {
+            storage.setItem(key + sfx, oldest); // it did not help: put it back
+            freed.pop();
+          }
+        } catch { /* best effort */ }
+      }
+    }
+  }
+  const dropJournal = () => {
+    if (!journaled) return;
+    try {
+      storage.removeItem(key + UNDO);
+      journaled = false;
+    } catch { /* it stays and is settled next time */ }
+  };
+
+  // 2. The live save. To make room, the journal (a duplicate) goes first, then the oldest backups; whatever was
+  //    given up is put back if the save fails in any way.
+  const putLive = () => {
     try {
       storage.setItem(key, text);
       return true;
@@ -14613,7 +14751,18 @@ function writeSlot(storage, key, { kind, shift, campaign = null }, { now = Date.
       return false;
     }
   };
-  let wrote = attempt();
+  const giveBack = () => {
+    for (const [suffix, old] of freed) {
+      try {
+        storage.setItem(key + suffix, old);
+      } catch { /* best effort */ }
+    }
+  };
+  let wrote = putLive();
+  if (!wrote && journaled) {
+    dropJournal();
+    wrote = putLive();
+  }
   for (const suffix of EXPENDABLE) {
     if (wrote) break;
     try {
@@ -14622,32 +14771,42 @@ function writeSlot(storage, key, { kind, shift, campaign = null }, { now = Date.
       storage.removeItem(key + suffix);
       freed.push([suffix, old]);
     } catch { continue; }
-    wrote = attempt();
+    wrote = putLive();
   }
   if (!wrote) {
-    // Giving the backups up did not help (the save is simply too big): put them back. The live save was never touched.
-    for (const [suffix, old] of freed) {
-      try {
-        storage.setItem(key + suffix, old);
-      } catch { /* best effort */ }
-    }
+    dropJournal();
+    giveBack();
     return { ok: false, reason: 'quota', error: 'Could not save — the browser has no room left; the previous save is unchanged' };
   }
 
-  // Read it back. A failed read-back counts as a failed save: an unverifiable write is not trusted.
+  // 3. Read it back. A failed read-back counts as a failed save: an unverifiable write is not trusted.
   let back;
   try {
     back = storage.getItem(key);
   } catch { /* back stays undefined */ }
   if (back !== text) {
+    let repaired = true;
     try {
       if (existing != null) storage.setItem(key, existing);
       else storage.removeItem(key); // an empty slot stays empty rather than keeping text nobody could check
-    } catch { /* nothing more can be done */ }
+    } catch {
+      repaired = false;
+    }
+    if (repaired) dropJournal(); // otherwise the journal is the previous save, kept for the next start
+    giveBack();
     return { ok: false, reason: 'verify', error: 'Could not save — what was stored could not be checked; the previous save was put back' };
   }
 
-  if (existing != null) rotate(storage, key, existing, now);
+  // 4. Rotate (the previous save becomes the newest backup when one is due), then close the journal.
+  let kept = true;
+  if (valid && due) {
+    try {
+      pushGeneration(storage, key, existing);
+    } catch {
+      kept = false; // no room for the copy: the journal stays, and is settled next time
+    }
+  }
+  if (kept) dropJournal();
   return { ok: true, bytes: text.length, ...(freed.length ? { freed: freed.map(([suffix]) => suffix.slice(1)) } : {}) };
 }
 

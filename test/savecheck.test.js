@@ -126,9 +126,11 @@ test('a damaged live save with the right counts falls back to the newest good ba
   assert.ok(store.m.get(`${KEY}.corrupt`), 'the damaged text is kept');
 });
 
-test('saves written before 0.18 have no check and are accepted as they are', () => {
-  const raw = edit(rawOf('quick'), (e) => { delete e.check; });
+test('envelopes written before 0.18 (format 2, no integrity block) are accepted as they are', () => {
+  const raw = edit(rawOf('quick'), (e) => { delete e.check; e.format = 2; });
   assert.equal(inspectRaw(raw).status, 'ok');
+  const career = edit(rawOf('career'), (e) => { delete e.check; e.format = 2; });
+  assert.equal(inspectRaw(career).status, 'ok');
 });
 
 test('a save from a newer game is "newer", whatever its check says', () => {

@@ -86,7 +86,8 @@ test('1e backups are rotated only after the new live save was written and read b
   const set = s.setItem.bind(s);
   s.setItem = (k, v) => { order.push(k.replace(KEY, '')); set(k, v); };
   assert.ok(put(s, 2, 6 * MIN).ok);
-  assert.deepEqual(order, ['', '.gen1'], 'the live save first, then the backup copy');
+  assert.deepEqual(order, ['.undo', '', '.gen1'], 'the journal, then the live save, then the backup copy');
+  assert.equal(s.m.has(`${KEY}.undo`), false, 'and the journal is closed at the end');
 });
 
 test('1f a damaged live save is never copied over a good backup', () => {
@@ -133,7 +134,7 @@ test('1h a failed verification on an empty slot leaves the slot empty', () => {
   assert.equal(t.m.has(KEY), false);
 });
 
-test('1i if even the repair write is refused, the generations are untouched and a load still finds a save', () => {
+test('1i if even the repair write is refused, the generations are untouched and the previous save survives in the journal', () => {
   const s = new Store();
   put(s, 1, 3 * MIN);
   put(s, 2, 6 * MIN); // live 2, gen1 1
@@ -146,15 +147,16 @@ test('1i if even the repair write is refused, the generations are untouched and 
   assert.equal(r.reason, 'verify');
   assert.equal(s.m.get(`${KEY}.gen1`), gen1);
   const read = readSlot(s, KEY);
-  assert.ok(['ok', 'migrated'].includes(read.status), 'the damaged live text falls back to the newest readable backup');
-  assert.equal(read.shift.time, 1);
+  assert.ok(['ok', 'migrated'].includes(read.status), 'the damaged live text falls back to the newest readable copy');
+  assert.equal(read.recoveredFrom, `${KEY}.undo`);
+  assert.equal(read.shift.time, 2, 'the save that was being replaced, not an older one');
 });
 
 // ---------------------------------------------------------------- compatibility ---
 
 test('3a a newer save is never overwritten, shuffled into the backups or deleted to make room (every way it can be newer)', () => {
   for (const mutate of [
-    (e) => { e.format = 3; },
+    (e) => { e.format = 4; },
     (e) => { e.shift.version = SHIFT_VERSION + 1; },
     (e) => { e.version = SHIFT_VERSION + 5; },
   ]) {
