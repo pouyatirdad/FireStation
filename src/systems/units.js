@@ -19,12 +19,15 @@ import { placeNear } from './places.js';
 import { rescuePerson } from './civilians.js';
 import { earn, spend } from './economy.js';
 import {
-  findPatient, hospitalInReach, isMedical, nearestHospital, nearestPatient, nearestPharmacy,
-  restockKits, treatPatient, unloadCargo,
+  findPatient, hospitalAvailable, hospitalById, hospitalInReach, isMedical, nearestHospital, nearestHospitals,
+  nearestPatient, nearestPharmacy, restockKits, treatPatient, unloadCargo,
 } from './medical.js';
+import { estimate } from './eta.js';
 import { workOnBlockade } from './blockades.js';
 import { findVictim, rescueVictim } from './water.js';
-import { clearRate, isCareer, speedMod, upgradeLevel, workRate } from './modifiers.js';
+import { clearRate, diveRate, diveReach, isCareer, speedMod, upgradeLevel, workRate } from './modifiers.js';
+import { registerPersistence } from './persistence.js';
+import { SCHEMAS, applyFields, loadFields, saveFields, uniqueById } from './schema.js';
 
 const CREW_OFFSETS = [
   { a: 0.85, r: 26 },
@@ -368,9 +371,9 @@ function spawnVehicle(state, type, station = null) {
   return engine;
 }
 
-function spawnCrew(state, engine) {
-  const number = state.nextCrew++;
-  const crew = {
+/** A crew member with every field at its starting value (not yet in the lists). */
+function crewBase(engine, number) {
+  return {
     id: `crew${number}`,
     kind: 'crew',
     number,
@@ -399,8 +402,14 @@ function spawnCrew(state, engine) {
     fetchTimer: 0,
     cut: null,
     boarding: false,
+    contamination: 0,
+    warnedHazard: false,
     status: 'aboard',
   };
+}
+
+function spawnCrew(state, engine) {
+  const crew = crewBase(engine, state.nextCrew++);
   engine.crewIds.push(crew.id);
   state.crew.push(crew);
   return crew;
@@ -521,6 +530,8 @@ function vehicleBase(state, type, overrides = {}) {
     kitAcc: 0,
     patientId: null,
     cargo: [],
+    hospitalId: null, // the hospital an ambulance with patients aboard is driving to
+    noHospital: false, // (transient) it has already said there is no hospital to reach
     goal: null,
     blockadeId: null,
     victimId: null,
@@ -530,105 +541,62 @@ function vehicleBase(state, type, overrides = {}) {
   };
 }
 
-const finite = (n) => typeof n === 'number' && Number.isFinite(n);
-const idOrNull = (v) => (typeof v === 'string' && v.length > 0 && v.length < 64 ? v : null);
-
 /**
- * The part of a saved vehicle that is its current order: the route it is driving, where it is
- * going, what it was sent to, whether it has arrived. Anything missing or damaged means "no
- * order", which is what saves written before routes were kept look like.
+ * Rebuild the fleet from a save. Every field goes through the engine and crew schemas (schema.js): wrong types
+ * and out-of-range numbers are repaired, unknown fields are kept, duplicate ids are dropped, and a vehicle's
+ * route, orders and timers come back as they were. `issues` collects what was repaired.
  */
-function savedOrder(entry) {
-  const path = Array.isArray(entry.path)
-    ? entry.path.filter((p) => p && finite(p.x) && finite(p.y)).slice(0, 4000).map((p) => ({ x: p.x, y: p.y }))
-    : [];
-  const goal = entry.goal && Number.isInteger(entry.goal.x) && Number.isInteger(entry.goal.y) && path.length > 0
-    ? { x: entry.goal.x, y: entry.goal.y } : null;
-  const m = entry.mission;
-  const mission = m && finite(m.x) && finite(m.y) && (m.mode === 'attack' || m.mode === 'refill')
-    ? { x: m.x, y: m.y, tid: idOrNull(m.tid), wid: idOrNull(m.wid), mode: m.mode } : null;
-  const s = entry.standbyFor;
-  const standbyFor = s && idOrNull(s.id) && idOrNull(s.kind) ? { kind: s.kind, id: s.id } : null;
-  const hasOrder = path.length > 0 || mission != null;
-  return {
-    path,
-    goal,
-    arrived: hasOrder ? Boolean(entry.arrived) : entry.arrived === true,
-    packTimer: finite(entry.packTimer) && entry.packTimer > 0 ? Math.min(entry.packTimer, 10) : 0,
-    wildfireId: idOrNull(entry.wildfireId),
-    blockadeId: idOrNull(entry.blockadeId),
-    victimId: idOrNull(entry.victimId),
-    patientId: idOrNull(entry.patientId),
-    standbyFor,
-    mission,
-    status: typeof entry.status === 'string' && entry.status.length < 40 ? entry.status : 'in quarters',
-  };
-}
-
-/** Rebuild the fleet from a save file. */
-export function restoreFleet(state, saved = {}) {
+export function restoreFleet(state, saved = {}, issues = []) {
   state.engines = [];
   state.crew = [];
   state.vehicleCount = {};
   state.nextCrew = 1;
 
-  for (const entry of saved.engines ?? []) {
+  const engines = uniqueById(saved.engines, 'engines');
+  issues.push(...engines.issues);
+  for (const entry of engines.list) {
     const type = CONFIG.vehicles[entry.type] ? entry.type : 'engine';
     const engine = vehicleBase(state, type, {
       id: entry.id,
-      number: entry.number ?? 1,
-      name: entry.name ?? CONFIG.vehicles[type].label,
-      bayIndex: entry.bayIndex ?? 0,
-      hotkey: entry.hotkey ?? '',
-      x: entry.x ?? state.city.spawn.x,
-      y: entry.y ?? state.city.spawn.y,
-      angle: entry.angle ?? state.city.spawn.angle,
-      water: entry.water ?? CONFIG.vehicles[type].capacity,
-      targetId: entry.targetId ?? null,
-      supply: entry.supply ?? null,
-      kits: entry.kits ?? CONFIG.vehicles[type].kits ?? 0,
-      cargo: (entry.cargo ?? []).map((c) => ({ ...c })),
-      ...savedOrder(entry),
+      number: Math.max(1, Math.round(Number(entry.number) || 1)),
+      name: CONFIG.vehicles[type].label,
     });
+    const loaded = loadFields(SCHEMAS.engine, { ...entry, type }, engine, { keep: true, where: `engine ${entry.id}` });
+    issues.push(...loaded.issues);
+    applyFields(engine, loaded);
+    if (engine.name === '') engine.name = CONFIG.vehicles[type].label;
+    if (engine.path.length === 0) engine.goal = null; // a destination only means something with a route
     state.vehicleCount[type] = Math.max(state.vehicleCount[type] ?? 0, engine.number);
     state.engines.push(engine);
   }
 
-  for (const entry of saved.crews ?? []) {
+  const crews = uniqueById(saved.crews, 'crews');
+  issues.push(...crews.issues);
+  for (const entry of crews.list) {
     const engine = state.engines.find((e) => e.id === entry.engineId);
-    if (!engine) continue;
-    const number = entry.number ?? state.nextCrew;
-    const crew = {
-      id: entry.id ?? `crew${number}`,
-      kind: 'crew',
-      number,
-      name: entry.name ?? `Crew ${number}`,
-      engineId: engine.id,
-      personId: entry.personId ?? null,
-      x: entry.x ?? engine.x,
-      y: entry.y ?? engine.y,
-      angle: 0,
-      path: [],
-      riding: entry.riding !== false,
-      targetId: entry.targetId ?? null,
-      spraying: false,
-      think: 0,
-      warned: false,
-      rescueTimer: 0,
-      rescueId: null,
-      wildfireId: entry.wildfireId ?? null,
-      patientId: null,
-      treatTimer: 0,
-      idleFor: 0,
-      victimId: null,
-      medic: Boolean(engine.spec?.medical),
-      tool: entry.riding !== false ? defaultTool(engine) : entry.tool ?? defaultTool(engine),
-      fetch: null,
-      fetchTimer: 0,
-      cut: entry.riding !== false || !entry.cut ? null : { ...entry.cut, timer: 0 },
-      boarding: false,
-      status: entry.riding !== false ? 'aboard' : 'standing by',
-    };
+    if (!engine) {
+      issues.push(`crew ${entry.id} belongs to a vehicle that is not in the save and was dropped`);
+      continue;
+    }
+    const number = Number.isFinite(entry.number) && entry.number >= 1 ? Math.round(entry.number) : state.nextCrew;
+    const crew = crewBase(engine, number);
+    crew.id = entry.id;
+    crew.engineId = engine.id;
+    crew.medic = Boolean(engine.spec?.medical);
+    const loaded = loadFields(SCHEMAS.crew, entry, crew, { keep: true, where: `crew ${entry.id}` });
+    issues.push(...loaded.issues);
+    applyFields(crew, loaded);
+    if (!('name' in entry)) crew.name = `Crew ${number}`;
+    if (crew.riding) {
+      // Aboard: nobody is working, the gear is stowed (a damaged save cannot leave a rider with a job).
+      Object.assign(crew, {
+        path: [], rescueId: null, patientId: null, victimId: null, fetch: null, cut: null, boarding: false,
+        tool: defaultTool(engine), status: 'aboard',
+      });
+    } else {
+      if (!('tool' in entry) || crew.tool == null) crew.tool = defaultTool(engine);
+      if (!('status' in entry)) crew.status = 'standing by';
+    }
     state.nextCrew = Math.max(state.nextCrew, number + 1);
     engine.crewIds.push(crew.id);
     state.crew.push(crew);
@@ -640,6 +608,22 @@ export function restoreFleet(state, saved = {}) {
   state.selected = null;
   return state.engines;
 }
+
+registerPersistence({
+  key: 'fleet',
+  keys: ['engines', 'crews', 'cut'],
+  fields: ['engines', 'crew', 'cut'],
+  order: 40,
+  save: (state) => ({
+    engines: state.engines.map((e) => saveFields(SCHEMAS.engine, e)),
+    crews: state.crew.map((c) => saveFields(SCHEMAS.crew, c)),
+    cut: cutList(state),
+  }),
+  load: (state, data, ctx) => {
+    restoreCuts(state, Array.isArray(data.cut) ? data.cut : []);
+    restoreFleet(state, { engines: data.engines, crews: data.crews }, ctx.issues);
+  },
+});
 
 export function findUnit(state, id) {
   return state.units.find((u) => u.id === id) ?? null;
@@ -966,6 +950,7 @@ export function orderEngine(state, engine, wx, wy, buildingId = null, wildfireId
   if (engine.spec.plane) return orderPlane(state, engine, wx, wy, buildingId, wildfireId);
   if (engine.spec.flying) return orderFlight(state, engine, wx, wy, buildingId, wildfireId);
   if (engine.spec.boat) return orderBoat(state, engine, wx, wy, buildingId, wildfireId);
+  engine.hospitalId = null; // a new order cancels a hospital run; `sendToHospital` sets it again after this
   const building = buildingOf(state, buildingId);
   let goal = null;
   if (building) {
@@ -1238,18 +1223,47 @@ export function diveVehiclesFor(state, victim) {
     .map((x) => x.e);
 }
 
-/** Take the stretcher cases to the nearest hospital. */
+/**
+ * The hospital a vehicle should take its patients to: the available one it reaches soonest by road (or, with
+ * `byRoute` off, the nearest in a straight line). Null when none can be reached.
+ */
+export function chooseHospital(state, engine) {
+  const rule = CONFIG.medical.hospital;
+  if (!rule.byRoute) return nearestHospital(state, engine.x, engine.y);
+  let best = null;
+  let bestSeconds = Infinity;
+  for (const h of nearestHospitals(state, engine.x, engine.y, rule.candidates)) {
+    const eta = estimate(state, engine, (h.x + h.w / 2) * TILE, (h.y + h.h / 2) * TILE);
+    if (eta.reachable && eta.seconds < bestSeconds) {
+      bestSeconds = eta.seconds;
+      best = h;
+    }
+  }
+  return best;
+}
+
+/** Take the stretcher cases to the best available hospital. */
 export function sendToHospital(state, engine) {
   if (!engine || !isMedical(engine)) return false;
-  const hospital = nearestHospital(state, engine.x, engine.y);
-  if (!hospital) {
-    addEvent(state, 'No hospital in the city', 'warn');
-    return false;
-  }
-  if (hospitalInReach(state, engine) && (engine.cargo?.length ?? 0) > 0) {
-    unloadCargo(state, engine, hospital);
+  const reach = hospitalInReach(state, engine);
+  if (reach && (engine.cargo?.length ?? 0) > 0) {
+    engine.noHospital = false;
+    unloadCargo(state, engine, reach);
+    engine.hospitalId = null;
     return true;
   }
+  const hospital = chooseHospital(state, engine);
+  if (!hospital) {
+    // Say so once, not every retry: the ambulance keeps its patients aboard and tries again.
+    if (!engine.noHospital) {
+      addEvent(state, (engine.cargo?.length ?? 0) > 0
+        ? `${engine.name}: no hospital it can reach — patients stay aboard`
+        : 'No hospital in the city', 'warn');
+    }
+    engine.noHospital = true;
+    return false;
+  }
+  engine.noHospital = false;
   recallCrew(state, engine);
   const ok = orderEngine(
     state,
@@ -1261,6 +1275,7 @@ export function sendToHospital(state, engine) {
   if (ok) {
     engine.targetId = null;
     engine.patientId = null;
+    engine.hospitalId = hospital.id;
     if ((engine.cargo?.length ?? 0) > 0) {
       addEvent(state, `${engine.name} taking ${engine.cargo.length} patient${engine.cargo.length === 1 ? '' : 's'} to ${hospital.name}`, 'info');
     }
@@ -1686,6 +1701,7 @@ function updateEngine(state, engine, dt) {
   }
 
   if (engine.path.length > 0) {
+    if (engine.hospitalId) divertFromLostHospital(state, engine); // checked on the road, not only when parked
     followPath(engine, dt, engine.spec.speed * TILE * (engine.spec.flying || engine.spec.boat ? 1 : state.trafficFactor ?? 1) * speedMod(state, engine));
     engine.pumping = false;
     engine.refilling = false;
@@ -1736,6 +1752,23 @@ function updateEngine(state, engine, dt) {
   else engine.status = 'standing by';
 }
 
+/**
+ * The hospital an ambulance is heading for has been lost (rubble, on fire): choose another at once, from where
+ * it is. If no other can be reached it stops, keeps its patients aboard, and `updateAmbulance` keeps trying.
+ */
+function divertFromLostHospital(state, engine) {
+  if (!engine.hospitalId || (engine.cargo?.length ?? 0) === 0) return;
+  const lost = hospitalById(state, engine.hospitalId);
+  if (hospitalAvailable(state, lost)) return;
+  engine.hospitalId = null;
+  addEvent(state, `${engine.name}: ${lost?.name ?? 'the hospital'} is out of service — finding another`, 'warn');
+  engine.hospitalRetry = state.time + CONFIG.medical.hospital.retry;
+  if (!sendToHospital(state, engine)) {
+    engine.path = [];
+    engine.goal = null;
+  }
+}
+
 function updateAmbulance(state, engine, dt) {
   if (engine.patientId) {
     const patient = findPatient(state, engine.patientId);
@@ -1746,13 +1779,18 @@ function updateAmbulance(state, engine, dt) {
   if ((engine.cargo?.length ?? 0) > 0) {
     const hospital = hospitalInReach(state, engine);
     if (hospital) {
+      engine.noHospital = false;
+      engine.hospitalId = null;
       unloadCargo(state, engine, hospital);
-    } else if (state.time >= (engine.hospitalRetry ?? 0)) {
-      const out = crewOf(state, engine).filter((c) => !c.riding);
-      if (out.length > 0 && engine.cargo.length >= engine.spec.carry) recallCrew(state, engine);
-      else if (out.length === 0) {
-        engine.hospitalRetry = state.time + 5;
-        sendToHospital(state, engine);
+    } else {
+      divertFromLostHospital(state, engine);
+      if (state.time >= (engine.hospitalRetry ?? 0)) {
+        const out = crewOf(state, engine).filter((c) => !c.riding);
+        if (out.length > 0 && engine.cargo.length >= engine.spec.carry) recallCrew(state, engine);
+        else if (out.length === 0 && (engine.path.length === 0 || !engine.hospitalId)) {
+          engine.hospitalRetry = state.time + CONFIG.medical.hospital.retry;
+          sendToHospital(state, engine);
+        }
       }
     }
   }
@@ -1796,7 +1834,7 @@ function updateAmbulance(state, engine, dt) {
 }
 
 function updateDiver(state, crew, engine, dt) {
-  const range = (engine.spec.diveRange ?? CONFIG.tools.diving.range) * TILE;
+  const range = (engine.spec.diveRange ?? CONFIG.tools.diving.range) * TILE * diveReach(state, crew);
   let victim = crew.victimId ? findVictim(state, crew.victimId) : null;
   if (!victim) {
     crew.victimId = null;
@@ -1849,7 +1887,7 @@ function updateDiver(state, crew, engine, dt) {
   crew.path.length = 0;
   crew.angle = angleTo(crew.x, crew.y, victim.x, victim.y);
   crew.status = 'rescuing';
-  crew.rescueTimer += dt * workRate(state, crew, 'rescue');
+  crew.rescueTimer += dt * workRate(state, crew, 'rescue') * diveRate(state, crew);
   victim.rescueTimer = crew.rescueTimer;
   const need = engine.spec.rescueTime;
   if (crew.rescueTimer >= need) {

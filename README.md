@@ -54,7 +54,7 @@ the night.
 | **Headquarters** | <kbd>B</kbd> opens a three-tab panel: **Fleet** (buy and sell, pick which station gets the vehicle, open Station 2 and the Harbour Dock), **Finance** and **Contracts**. |
 | **Injured** | People hurt in a fire lie on the street with a countdown ring and a red cross. Right-click them or press <kbd>D</kbd> with an ambulance selected. Medical emergencies also come in as calls of their own. |
 | **Pharmacy** | An ambulance carries 8 medical kits (one per patient). Restock slowly and free on the station apron, or fast beside any pharmacy for $12 a kit. <kbd>P</kbd> sends the selected ambulance to the nearest one. |
-| **Hospital** | Each base has its own hospital beside the apron (Station 2's opens with the station). A **critical** patient (flagged on their card) is stabilised on the spot, put on a stretcher (two per ambulance, eight on a bus) and driven to the base hospital automatically, for $260 each. <kbd>K</kbd> sends the ambulance by hand. **When an ambulance has finished its work it drives back to the base hospital by itself.** |
+| **Hospital** | Each base has its own hospital beside the apron, and **any standing hospital in the city takes patients**. A **critical** patient (flagged on their card) is stabilised on the spot, put on a stretcher (two per ambulance, eight on a bus) and driven automatically to the hospital the ambulance reaches soonest by road, for $260 each. A hospital that is destroyed or on fire is out of service at once: an ambulance heading for it picks another from where it is, and with none left the patients stay aboard until one stands. The emergency medical service call-out takes its critical patients to a hospital too. <kbd>K</kbd> sends the ambulance by hand. **When an ambulance has finished its work it drives back to its station by itself.** |
 | **Roads** | Wrecks and debris **block the street**: those tiles are closed to the fleet until a deployed crew clears them (a firefighter with a rescue cutter works 1.8× as fast). Engines on the move re-plan round a new blockage. Traffic fills every avenue, queues behind a wreck, and in rush hour (07–09 and 16:30–18:30) slows your response by 20%. |
 | **Wind** | The top bar shows the wind. Fire spreads up to ~2.5× as often downwind and barely crosses upwind; a forest fire creeps downwind and throws embers further that way; smoke and sparks lean with it. It shifts every few minutes. |
 | **Find it** | <kbd>Tab</kbd> jumps to the next incident (fire, forest fire, trapped people or an injured person), <kbd>Home</kbd> back to the station. Off-screen incidents get an arrow on the edge of the screen and a dot on the minimap. |
@@ -150,6 +150,7 @@ The **Finance** tab holds the levers:
 
 The south of the map is the **harbour** and a **river** runs down through the east, crossed by every street on a bridge. People go into the water (a car off a bridge, someone off the quay) and have about 80–130 seconds.
 
+- **Presets can ask for a *Diving unit*** (any vehicle that can put divers in the water), which is what the built-in *Water rescue* preset does. In a career, **Dive Rescue Training** gives a crew member a certificate: a certified diver swims 25 % further from the vehicle and brings someone out 20 % faster; an uncertified one swims 20 % less far and works 20 % slower.
 - **No special vehicle is needed to dive.** An engine or rescue unit drives to the bank, the firefighters it has diving gear for suit up and swim out, and the others stay aboard; the **rescue boat** sails to the casualty and puts its divers over the side. Right-click the person, or give a firefighter diving gear (<kbd>V</kbd>) yourself. Someone brought out is a critical patient: the ambulances and the hospital take over.
 - **Fireboat** pumps river or harbour water without limit from 18 tiles out, but only works fires near the water. **Air tanker** circles a fire dropping water and skims the sea to refill. Both are strong, and neither is any use inland.
 - Boats berth at the **Harbour Dock** ($6,500, sixteen berths on the quay), which has to be bought first.
@@ -319,7 +320,7 @@ their own save slot and keep your best scores; they never touch Quick Response o
 
 Three independent slots: Quick Response (`firestation.save.v16`, the key earlier versions used), career
 (`firestation.career.v1`) and the challenge in progress. A slot holds `{ format, kind, shift, campaign }`.
-Shift saves are version 17.
+Shift saves are version 18 and campaigns version 2 (0.18).
 
 - A bare version-16 Quick Response save still loads; the first time it is replaced a copy is kept
   under `<key>.bak`.
@@ -332,6 +333,16 @@ Shift saves are version 17.
   replaces. An unloadable save says why instead of failing silently.
 - A career is saved only while a shift is running; once a shift is filed the next shift is built
   before the next save.
+- **The last three saves of each slot are kept** (`<key>.gen1` newest, `.gen2`, `.gen3`), at least two minutes
+  apart, and appear under *Recover an earlier save*. If the browser refuses a save (storage full), the save already
+  there is left exactly as it was and older backups are given up to make room; if what was stored does not read
+  back correctly the previous save is put back. A save cut short by a crash is replaced on load by the newest
+  readable backup, and a copy of the damaged one is kept.
+- A load repairs damaged values (a wrong type, an impossible number, a reference to something that is gone,
+  a duplicated id), keeps fields it does not know, and tells you how many were repaired (the details are in the
+  browser console).
+- Saves are small: only buildings that changed are written. A shift in the middle of a busy incident is
+  15–40 KB (it was over 200 KB), so with three backups a slot takes well under 200 KB.
 
 ## How it works
 
@@ -405,8 +416,9 @@ simulation knows about the DOM, and nothing in the renderer changes the simulati
   dispatch log.
 - **Wildfires** (`src/systems/wildfire.js`) are growing areas that spread into buildings and are
   fought from the tree line.
-- **Save** (`serialize` / `loadState` in `src/systems/game.js`) stores time, credits, building
-  states, the fleet, fires and wildfires in `localStorage`.
+- **Save** (`serialize` / `loadState` in `src/systems/game.js`) asks each system for its part through the
+  persistence registry (`src/systems/persistence.js`); the entities' fields are declared in
+  `src/systems/schema.js`. Everything goes to `localStorage`.
 - **Rendering** (`src/render/render.js`) is a shallow 2.5D: footprints, lifted roofs, south walls,
   one painter's list for buildings, units and patients. Only the roads, trees and buildings in view
   are drawn, level-of-detail drops detail when zoomed out, district labels scale with the zoom and a
