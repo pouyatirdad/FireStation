@@ -77,6 +77,52 @@ All notable changes to FireStation. The game is one self-contained `index.html`;
 - Smoke-tested in a real browser page: new game and save, reload and restore in the middle of an incident, a career,
   a challenge, and the genuine 0.9 save upgraded and saved again.
 
+### Milestone 2 audit — backup failure safety and integrity checks
+
+Bugs found and fixed (each is covered by a test that fails on the code before the audit):
+
+- **A failed save used to cost a backup.** Backups were rotated before the new save was written, so a save that
+  then failed (storage full, or not read back correctly) had already pushed the oldest generation out and replaced
+  `.gen1` with a copy of the live save. Backups are now rotated only after the new save is written and verified.
+- **A full browser could delete the only copy of a 0.9 save.** To make room, `writeSlot` gave up `.bak` (the pre-0.18
+  save), `.prev` (the replaced career) and `.gen1`. Only `.gen3`, `.gen2` and `.replaced` can be given up now; the rest
+  never are.
+- **A failed verification on an empty slot left unchecked text as the live save.** The slot is now emptied again.
+- **A damaged live save was copied over a good backup** the next time a save was written. Only a save that reads as
+  valid is rotated into the backups.
+- **Reading and writing disagreed about "newer".** A save whose envelope carried a newer top-level version was refused
+  for overwriting but loaded as an ordinary save. Both now call it newer. A newer save is also judged before any
+  integrity check, so a checksum from a newer build can never make it look damaged and divert the load to an older
+  backup.
+- **The integrity check was too narrow.** The envelope counted only vehicles, crews and patients. It now counts every
+  list (adds people in the water, wrecks, forest fires, changed buildings and a career's people) and carries a 53-bit
+  checksum of the shift and campaign text (about 100 characters in all). A damaged save that keeps every count the
+  same (a changed field, a swapped order) is caught by the checksum.
+- Tests: `backups-audit.test.js` (12: quota, byte-for-byte generations, rotation order, read-back that throws, empty
+  slot, newer saves, the genuine 0.9 save under a full browser) and `savecheck.test.js` (16: truncation at 26 points,
+  each list emptied, shortened or deleted, same-length damage, a career losing people, no false alarms on busy Quick,
+  Career and Challenge saves). 9 of the 12 backup tests fail on the code before the audit.
+
+### Milestone 2 audit, second round — rollback, required integrity block, interrupted saves
+
+- **Rollback left backups missing.** When the save had given up `.gen3`, `.gen2` or `.replaced` to make room and the
+  read-back then failed, the previous live save was restored but the given-up backups were not. They are now put back on
+  every failure path. (A combined test: quota refuses the write, backups are removed, a second write is stored, the
+  read-back fails or throws, and every backup key ends up with exactly its original contents. If the repair write is
+  refused as well in a full browser the given-up backups may not fit back; that case is tested and documented.)
+- **A current save could pass with its integrity block removed.** From envelope format 3 the block is required and must be
+  complete (every list count, a career's people count, the checksum); a missing, partial or malformed block makes the
+  save damaged. Envelope format moved from 2 to 3 for this: 0.17.1 already wrote format 2 *without* a block, so requiring it
+  for "format 2 and later" would have rejected the genuine 0.17.1 saves. Formats 1 and 2 load as before.
+- **Interrupted saves (journal).** The save being replaced is copied to `<key>.undo` first; the new save is written over
+  the live slot and read back; the previous save becomes `.gen1`; the copy is removed. A death after any one of those storage
+  operations leaves the previous and/or the new save readable, and the next start settles it deterministically.
+  Tested by killing a simulated browser after every storage operation, whole or torn, of seven kinds of save, then reading
+  with a fresh instance. Exact limits are in `DEVELOPMENT_PROGRESS.md` and the header of `saves.js`.
+- Two defects in the journal's first version, found by those tests and fixed: re-running a half-finished generation shift
+  lost a generation, and a torn `.bak` copy of a pre-0.18 save was never repaired.
+- Tests: `rollback.test.js` (5), `integrity-required.test.js` (17), `crash.test.js` (12); 524 in all.
+
 ## 0.17.1 — Vehicles keep driving after a load
 
 - **Fixed:** a vehicle driving to a call stopped where it was after a save was loaded (a browser refresh
