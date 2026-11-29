@@ -11,8 +11,29 @@
 //     readable backup generation is offered instead;
 //   - missing or damaged fields get safe defaults instead of failing the load (see schema.js);
 //   - the last three saves of a slot are kept (`<key>.gen1` newest ... `.gen3`), at least
-//     `BACKUP_EVERY_MS` apart; a write that fails (storage full, blocked, or not read back the way
-//     it was written) leaves the live save as it was, and frees older backups before giving up.
+//     `BACKUP_EVERY_MS` apart.
+//
+// What `writeSlot` guarantees, case by case (tested in test/backups-audit.test.js):
+//
+//   1. The LIVE save. If a write fails for any reason (storage full, blocked, stored text not equal to what was
+//      written, read-back impossible) the slot afterwards holds exactly what it held before, or nothing if it
+//      was empty: a failed verification never leaves an unverified save behind. The one exception is storage
+//      that also refuses the repair write straight afterwards; then the previous text survives only as a backup.
+//   2. The three BACKUP GENERATIONS. A failed write does not touch them: they are byte-for-byte what they were.
+//      Backups are only rotated after the new live save has been written and read back, never before.
+//      To make room for a live save that does not fit, `.gen3`, `.gen2` and `.replaced` are given up (in that
+//      order) and put back if that did not help; `.gen1`, `.prev` (the replaced career), `.bak` (a pre-0.18
+//      save) and `.corrupt` are never deleted to make room.
+//   3. After a SUCCESSFUL write the generations move down one (the oldest is dropped, by design), but only if the
+//      save being replaced reads as a valid save: a damaged live save is never copied over a good backup. If the
+//      browser has no room for the rotated copy the save still succeeds and the history is just shorter.
+//   4. An older game's save is never read down or overwritten (shift version, campaign version, envelope format).
+//
+// Detecting an incomplete or damaged save. The envelope carries a count of every list in the shift (vehicles,
+// crews, patients, people in the water, wrecks, forest fires, changed buildings, and a career's people) and a
+// 53-bit checksum of the shift and campaign text. A write cut short cannot parse as JSON at all; anything that
+// still parses but has lost or changed a section fails the counts or the checksum. Saves written before 0.18
+// carry no checksum and are accepted as they are (tested in test/savecheck.test.js).
 //
 // Storage is passed in (the browser's localStorage, or a stub in the tests).
 
@@ -220,25 +241,19 @@ export function inspectRaw(raw) {
     legacy = true;
     value = { format: 1, kind: 'quick', shift: value };
   }
-  if (value.format > ENVELOPE_FORMAT) return { status: 'newer', error: 'This save was made by a newer version of the game' };
+  // `writeSlot` refuses to overwrite any of these, so reading must agree that they are "newer".
+  if (value.format > ENVELOPE_FORMAT || Number(value.version) > SHIFT_VERSION) return { status: 'newer', error: 'This save was made by a newer version of the game' };
 
   const migrated = migrateShift(value.shift);
   if (!migrated.ok) {
     if (migrated.newer) return { status: 'newer', error: 'This save was made by a newer version of the game' };
     return { status: 'corrupt', error: migrated.error };
   }
+  // A save from a newer game is judged by that game's rules, never by ours: only ours are checked here.
+  const broken = Number(value.campaign?.version ?? 0) > CAMPAIGN_VERSION ? null : integrityProblem(value);
+  if (broken) return { status: 'corrupt', error: broken };
   const n = normalizeShift(migrated.data);
   if (!n.ok) return { status: 'corrupt', error: n.errors[0] };
-  // The envelope records how many vehicles and buildings it was written with; fewer means a write was cut short.
-  const check = value.check;
-  if (check && typeof check === 'object') {
-    for (const k of ['engines', 'crews', 'patients']) {
-      if (Number.isFinite(check[k]) && Array.isArray(migrated.data[k]) && migrated.data[k].length !== check[k]) {
-        return { status: 'corrupt', error: `The save is incomplete (${k}: ${migrated.data[k].length} of ${check[k]})` };
-      }
-    }
-  }
-
   let campaign = null;
   if (value.kind === 'career') {
     campaign = normalizeCampaign(value.campaign);
@@ -351,14 +366,66 @@ function keepCopy(storage, key, raw) {
   } catch { /* nothing more can be done */ }
 }
 
+/** A fast 53-bit string hash (cyrb53): not a security measure, a way to notice that text changed. */
+export function checksum(text) {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/** The lists whose lengths the envelope records. */
+const COUNTED = ['engines', 'crews', 'patients', 'victims', 'blockades', 'wildfires', 'buildings'];
+
+/** The `check` block of an envelope: list lengths and a checksum of the shift and campaign text. */
+function checkBlock(shift, shiftText, campaign, campaignText) {
+  const check = {};
+  for (const k of COUNTED) check[k] = Array.isArray(shift[k]) ? shift[k].length : 0;
+  if (campaign) check.people = Array.isArray(campaign.personnel) ? campaign.personnel.length : 0;
+  check.sum = checksum(shiftText + (campaignText ?? ''));
+  return check;
+}
+
+/** What is wrong with an envelope's integrity block, or null. Envelopes without one (before 0.18) pass. */
+function integrityProblem(value) {
+  const check = value.check;
+  if (!check || typeof check !== 'object') return null;
+  const shift = value.shift;
+  if (!shift || typeof shift !== 'object') return 'The save has no shift';
+  for (const k of COUNTED) {
+    if (Number.isFinite(check[k]) && (!Array.isArray(shift[k]) || shift[k].length !== check[k])) {
+      return `The save is incomplete (${k}: ${Array.isArray(shift[k]) ? shift[k].length : 'missing'} of ${check[k]})`;
+    }
+  }
+  if (Number.isFinite(check.people) && (!Array.isArray(value.campaign?.personnel) || value.campaign.personnel.length !== check.people)) {
+    return 'The save is incomplete (people)';
+  }
+  if (typeof check.sum === 'string') {
+    const again = checksum(JSON.stringify(shift) + (value.campaign ? JSON.stringify(value.campaign) : ''));
+    if (again !== check.sum) return 'The save is damaged (its checksum does not match)';
+  }
+  return null;
+}
+
 const savedAtOf = (raw) => {
   const p = parse(raw);
   return p.ok && p.value && Number.isFinite(p.value.savedAt) ? p.value.savedAt : 0;
 };
 
-/** Keep `existing` (the save about to be replaced) as generation 1 when it is old enough; shift the others down. */
+/**
+ * After a successful write: keep `existing` (the save that was just replaced) as generation 1 when it is a
+ * valid save and old enough, shifting the others down. Best effort: a failure only means a shorter history.
+ */
 function rotate(storage, key, existing, now) {
   try {
+    const info = inspectRaw(existing);
+    if (info.status !== 'ok' && info.status !== 'migrated') return false; // never copy damage over a good backup
     const g1 = storage.getItem(key + GEN_SUFFIXES[0]);
     const when = savedAtOf(existing) || now;
     if (g1 != null && when - savedAtOf(g1) < BACKUP_EVERY_MS) return false;
@@ -369,21 +436,16 @@ function rotate(storage, key, existing, now) {
     storage.setItem(key + GEN_SUFFIXES[0], existing);
     return true;
   } catch {
-    return false; // no room for a backup is no reason to refuse the save itself
+    return false;
   }
 }
 
-/** Backups that may be given up, oldest first, to make room for a live save. */
-const EXPENDABLE = [...GEN_SUFFIXES].reverse().concat(['.replaced', '.prev', '.bak']);
+/** Backups that may be given up, in this order, to make room for a live save (see the guarantees above). */
+const EXPENDABLE = [GEN_SUFFIXES[GENERATIONS - 1], GEN_SUFFIXES[GENERATIONS - 2], '.replaced'].filter(Boolean);
 
 /**
- * Write a slot. Refuses to overwrite a save from a newer game, keeps a copy of an old-format save the first
- * time it is replaced, keeps the last three saves, and never loses the live save to a failed write:
- *   - the new text is built before anything is touched;
- *   - if the browser refuses it (storage full), older backups are given up one at a time and the write is
- *     tried again, and if it still fails the live save is exactly what it was;
- *   - after the write the text is read back; if it is not what was written the previous save is put back.
- * Returns `{ ok, ... }`; on failure `reason` is 'newer', 'quota', 'storage' or 'verify'.
+ * Write a slot. See the guarantees in the header of this file. Returns `{ ok, ... }`; on failure `reason` is
+ * 'newer', 'quota', 'storage' or 'verify'.
  */
 export function writeSlot(storage, key, { kind, shift, campaign = null }, { now = Date.now() } = {}) {
   let existing = null;
@@ -403,15 +465,17 @@ export function writeSlot(storage, key, { kind, shift, campaign = null }, { now 
     return { ok: false, reason: 'storage', error: 'Could not save — the browser blocked storage' };
   }
 
+  // Everything is built in memory first; the text is assembled by hand so the shift is written out only once.
   let text;
   try {
-    const check = { engines: shift.engines?.length ?? 0, crews: shift.crews?.length ?? 0, patients: shift.patients?.length ?? 0 };
-    text = JSON.stringify({ format: ENVELOPE_FORMAT, kind, savedAt: now, check, shift, ...(campaign ? { campaign } : {}) });
+    const shiftText = JSON.stringify(shift);
+    const campaignText = campaign ? JSON.stringify(campaign) : null;
+    if (typeof shiftText !== 'string') throw new Error('no shift');
+    const check = checkBlock(shift, shiftText, campaign, campaignText);
+    text = `{"format":${ENVELOPE_FORMAT},"kind":${JSON.stringify(kind)},"savedAt":${JSON.stringify(now)},"check":${JSON.stringify(check)},"shift":${shiftText}${campaignText ? `,"campaign":${campaignText}` : ''}}`;
   } catch {
     return { ok: false, reason: 'storage', error: 'Could not save — the shift could not be written out' };
   }
-
-  if (existing != null) rotate(storage, key, existing, now);
 
   const freed = []; // [suffix, text] of the backups given up, so they can be put back if it was no use
   const attempt = () => {
@@ -434,7 +498,7 @@ export function writeSlot(storage, key, { kind, shift, campaign = null }, { now 
     wrote = attempt();
   }
   if (!wrote) {
-    // Giving the backups up did not help (the save is simply too big): put them back.
+    // Giving the backups up did not help (the save is simply too big): put them back. The live save was never touched.
     for (const [suffix, old] of freed) {
       try {
         storage.setItem(key + suffix, old);
@@ -443,16 +507,20 @@ export function writeSlot(storage, key, { kind, shift, campaign = null }, { now 
     return { ok: false, reason: 'quota', error: 'Could not save — the browser has no room left; the previous save is unchanged' };
   }
 
-  let back = null;
+  // Read it back. A failed read-back counts as a failed save: an unverifiable write is not trusted.
+  let back;
   try {
     back = storage.getItem(key);
-  } catch { /* read-back is best-effort */ }
+  } catch { /* back stays undefined */ }
   if (back !== text) {
     try {
       if (existing != null) storage.setItem(key, existing);
+      else storage.removeItem(key); // an empty slot stays empty rather than keeping text nobody could check
     } catch { /* nothing more can be done */ }
-    return { ok: false, reason: 'verify', error: 'Could not save — what was stored did not match; the previous save was put back' };
+    return { ok: false, reason: 'verify', error: 'Could not save — what was stored could not be checked; the previous save was put back' };
   }
+
+  if (existing != null) rotate(storage, key, existing, now);
   return { ok: true, bytes: text.length, ...(freed.length ? { freed: freed.map(([suffix]) => suffix.slice(1)) } : {}) };
 }
 

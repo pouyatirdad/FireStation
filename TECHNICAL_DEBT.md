@@ -26,6 +26,8 @@ should only be extended.
 - The EMS call stores `cargo`, `hospitalId`, `deliverAt`, `waiting` on the support record; saves keep them
   through `restoreSupport`'s spread, which is another unvalidated path.
 
+- The envelope checksum covers the whole shift and campaign text, so any new field is covered automatically; the
+  list counts in `COUNTED` (saves.js) need a new entry only when a new top-level list is added to the shift.
 - Deferred from M1: the patient release order (design in DEVELOPMENT_PROGRESS.md, "Architecture decisions").
   It needs a `stabilised` patient state so a released patient is neither dropped nor paid for twice.
 

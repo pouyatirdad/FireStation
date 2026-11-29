@@ -189,6 +189,14 @@ M2 decisions:
 - Unknown fields are kept rather than dropped (forward-compatible and visible), at the cost of an `extra` bag.
 - A first load may clear a reference that points at nothing (a goal without a route, a patient who was taken
   away); after that a load is a fixed point. The test states exactly that.
-- Rotation of backups happens *before* the new write, so a crash between the two steps loses nothing; a failed write
-  leaves the earlier saves in place (the rotated copy is harmless).
+- Backups are rotated *after* the new live save has been written and read back. (The first version rotated first,
+  which let a failed save cost the oldest generation; the audit moved it. The price: if the tab is killed between the two
+  synchronous writes the previous save is not copied into the backups; the older generations are unaffected.)
+- Guarantees of `writeSlot`, written at the top of saves.js and tested: a failed write leaves the live save and all three
+  generations byte for byte as they were; `.gen1`, `.prev`, `.bak` and `.corrupt` are never deleted to make room; a write
+  that cannot be verified is not trusted; the one exception is storage that also refuses the repair write.
+- Integrity: counts of every list plus a 53-bit checksum. It detects any change to the shift or campaign text, not only
+  truncation. Its limits: it is not a security measure (anyone can recompute it), a 1-in-2^53 chance of an undetected random
+  change, and it cannot tell a *valid but wrong* save (a bug that writes consistent nonsense) from a good one. Hand edits to a
+  current save are reported as damage.
 - Re-sealing a saved blockade does not re-plan every vehicle's route (it used to), so a route comes back as it was.

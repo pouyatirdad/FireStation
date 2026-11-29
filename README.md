@@ -334,10 +334,22 @@ Shift saves are version 18 and campaigns version 2 (0.18).
 - A career is saved only while a shift is running; once a shift is filed the next shift is built
   before the next save.
 - **The last three saves of each slot are kept** (`<key>.gen1` newest, `.gen2`, `.gen3`), at least two minutes
-  apart, and appear under *Recover an earlier save*. If the browser refuses a save (storage full), the save already
-  there is left exactly as it was and older backups are given up to make room; if what was stored does not read
-  back correctly the previous save is put back. A save cut short by a crash is replaced on load by the newest
-  readable backup, and a copy of the damaged one is kept.
+  apart, and appear under *Recover an earlier save*. What a failed save does:
+  - *The live save* is never lost to it. If the browser refuses the write (storage full or blocked), or what was
+    stored cannot be read back identical, the slot holds exactly what it held before (or stays empty); text that
+    could not be checked is never left as the live save.
+  - *The backups* are not touched by a failed save: all three generations are byte for byte as they were. They are
+    only rotated after a new save has been written and read back, and a damaged live save is never copied over a good
+    backup. To fit a save that is too big, `.gen3`, `.gen2` and `.replaced` are given up first (and put back if it
+    still does not fit); the newest backup, the replaced career (`.prev`), the pre-0.18 save (`.bak`) and the copy of a
+    damaged save (`.corrupt`) are never deleted to make room.
+  - The one exception: storage that also refuses the repair write straight after a bad write. Then the previous text
+    survives only as a backup, and a load picks the newest readable one.
+- **Damaged or cut-short saves are noticed.** A write that was cut short cannot be parsed. A save that parses but has
+  lost or changed something is caught by the counts of every list (vehicles, crews, patients, people in the water,
+  wrecks, forest fires, changed buildings, a career's people) and a checksum of the shift and campaign text. Such a
+  save is replaced on load by the newest readable backup, and a copy of it is kept. Saves from before 0.18 have no
+  check and are accepted as they are; a hand-edited current save fails its checksum, so edit a copy, not the slot.
 - A load repairs damaged values (a wrong type, an impossible number, a reference to something that is gone,
   a duplicated id), keeps fields it does not know, and tells you how many were repaired (the details are in the
   browser console).

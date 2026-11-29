@@ -77,6 +77,32 @@ All notable changes to FireStation. The game is one self-contained `index.html`;
 - Smoke-tested in a real browser page: new game and save, reload and restore in the middle of an incident, a career,
   a challenge, and the genuine 0.9 save upgraded and saved again.
 
+### Milestone 2 audit — backup failure safety and integrity checks
+
+Bugs found and fixed (each is covered by a test that fails on the code before the audit):
+
+- **A failed save used to cost a backup.** Backups were rotated before the new save was written, so a save that
+  then failed (storage full, or not read back correctly) had already pushed the oldest generation out and replaced
+  `.gen1` with a copy of the live save. Backups are now rotated only after the new save is written and verified.
+- **A full browser could delete the only copy of a 0.9 save.** To make room, `writeSlot` gave up `.bak` (the pre-0.18
+  save), `.prev` (the replaced career) and `.gen1`. Only `.gen3`, `.gen2` and `.replaced` can be given up now; the rest
+  never are.
+- **A failed verification on an empty slot left unchecked text as the live save.** The slot is now emptied again.
+- **A damaged live save was copied over a good backup** the next time a save was written. Only a save that reads as
+  valid is rotated into the backups.
+- **Reading and writing disagreed about "newer".** A save whose envelope carried a newer top-level version was refused
+  for overwriting but loaded as an ordinary save. Both now call it newer. A newer save is also judged before any
+  integrity check, so a checksum from a newer build can never make it look damaged and divert the load to an older
+  backup.
+- **The integrity check was too narrow.** The envelope counted only vehicles, crews and patients. It now counts every
+  list (adds people in the water, wrecks, forest fires, changed buildings and a career's people) and carries a 53-bit
+  checksum of the shift and campaign text (about 100 characters in all). A damaged save that keeps every count the
+  same (a changed field, a swapped order) is caught by the checksum.
+- Tests: `backups-audit.test.js` (12: quota, byte-for-byte generations, rotation order, read-back that throws, empty
+  slot, newer saves, the genuine 0.9 save under a full browser) and `savecheck.test.js` (16: truncation at 26 points,
+  each list emptied, shortened or deleted, same-length damage, a career losing people, no false alarms on busy Quick,
+  Career and Challenge saves). 9 of the 12 backup tests fail on the code before the audit.
+
 ## 0.17.1 — Vehicles keep driving after a load
 
 - **Fixed:** a vehicle driving to a call stopped where it was after a save was loaded (a browser refresh
